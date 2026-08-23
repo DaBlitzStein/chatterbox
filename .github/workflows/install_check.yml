@@ -21,3 +21,8 @@ jobs:
     - name: Test Standard Install
       run: |
         pip install -e .
+
+    - name: Run Tests
+      run: |
+        pip install -e ".[dev]"
+        pytest tests -q
