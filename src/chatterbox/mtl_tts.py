@@ -277,6 +277,24 @@ class ChatterboxMultilingualTTS:
         ).to(device=self.device)
         self.conds = Conditionals(t3_cond, s3gen_ref_dict)
 
+    def save_voice(self, fpath: str | Path):
+        """Persist the prepared voice conditionals to ``fpath``.
+
+        Gives byte-identical voice embeddings across sessions without
+        reprocessing the reference audio. Call after the last
+        ``prepare_conditionals`` / ``generate(audio_prompt_path=...)``.
+        """
+        if self.conds is None:
+            raise ValueError(
+                "No conditionals prepared: call prepare_conditionals() "
+                "or generate(audio_prompt_path=...) first."
+            )
+        self.conds.save(Path(fpath))
+
+    def load_voice(self, fpath: str | Path):
+        """Load voice conditionals previously saved with :meth:`save_voice`."""
+        self.conds = Conditionals.load(fpath, map_location="cpu").to(self.device)
+
     def generate(
         self,
         text,
