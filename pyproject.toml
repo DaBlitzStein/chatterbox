@@ -31,6 +31,16 @@ dependencies = [
     "omegaconf"
 ]
 
+[project.optional-dependencies]
+api = [
+    "fastapi",
+    "uvicorn",
+    "soundfile",
+]
+
+[project.scripts]
+chatterbox-api = "chatterbox.api:main"
+
 [project.urls]
 Homepage = "https://github.com/resemble-ai/chatterbox"
 Repository = "https://github.com/resemble-ai/chatterbox"
