@@ -123,7 +123,11 @@ class ChatterboxTTS:
         self.tokenizer = tokenizer
         self.device = device
         self.conds = conds
-        self.watermarker = perth.PerthImplicitWatermarker()
+        self.watermarker = (
+            perth.PerthImplicitWatermarker()
+            if perth.PerthImplicitWatermarker is not None
+            else perth.DummyWatermarker()
+        )
 
     @classmethod
     def from_local(cls, ckpt_dir, device) -> 'ChatterboxTTS':

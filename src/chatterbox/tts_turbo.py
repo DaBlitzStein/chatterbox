@@ -130,7 +130,11 @@ class ChatterboxTurboTTS:
         self.device = device
         self.conds = conds
         self.model_label = model_label  # "Turbo" or "Nano", used for logging
-        self.watermarker = perth.PerthImplicitWatermarker()
+        self.watermarker = (
+            perth.PerthImplicitWatermarker()
+            if perth.PerthImplicitWatermarker is not None
+            else perth.DummyWatermarker()
+        )
 
     @classmethod
     def from_local(cls, ckpt_dir, device, nano=False) -> 'ChatterboxTurboTTS':
