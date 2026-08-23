@@ -27,6 +27,38 @@ MULTILINGUAL_T3_MODELS = {
     "t3_mtl23ls_v3": "t3_mtl23ls_v3.safetensors",
 }
 
+# Single Language Pack: dedicated finetunes with tighter language- and
+# region-specific quality than the general multilingual checkpoints
+# (e.g. issue #451: Spanish sounding Latin American rather than Castilian).
+# These repos ship only the pack-specific weights; ve.pt and conds.pt are
+# pulled from the base repo when the pack does not include them.
+LANGUAGE_PACKS = {
+    "es-es": {
+        "repo_id": "ResembleAI/Chatterbox-Multilingual-es-es",
+        "t3_model": "t3_es_es.safetensors",
+    },
+    "es-mx-latam": {
+        "repo_id": "ResembleAI/Chatterbox-Multilingual-es-mx-latam",
+        "t3_model": "t3_es_mx_latam.safetensors",
+    },
+    "pt-br": {
+        "repo_id": "ResembleAI/Chatterbox-Multilingual-pt-br",
+        "t3_model": "t3_pt_br.safetensors",
+    },
+    "pt-pt": {
+        "repo_id": "ResembleAI/Chatterbox-Multilingual-pt-pt",
+        "t3_model": "t3_pt_pt.safetensors",
+    },
+    "zh-cmn": {
+        "repo_id": "ResembleAI/Chatterbox-Multilingual-zh-cmn",
+        "t3_model": "t3_zh_cmn.safetensors",
+    },
+    "hi": {
+        "repo_id": "ResembleAI/Chatterbox-Multilingual-hi",
+        "t3_model": "t3_hi.safetensors",
+    },
+}
+
 # Supported languages for the multilingual model
 SUPPORTED_LANGUAGES = {
   "ar": "Arabic",
@@ -55,17 +87,40 @@ SUPPORTED_LANGUAGES = {
 }
 
 
+# Constant buffers the S3Gen tokenizer rebuilds on construction; language
+# pack checkpoints omit them from the state dict.
+S3GEN_REBUILT_BUFFERS = {"tokenizer._mel_filters", "tokenizer.window"}
+
+
 def _resolve_multilingual_t3_model(t3_model: str | None) -> str:
     if t3_model is None:
         return DEFAULT_MULTILINGUAL_T3_MODEL
     if t3_model in MULTILINGUAL_T3_MODELS:
         return MULTILINGUAL_T3_MODELS[t3_model]
+    if t3_model in LANGUAGE_PACKS:
+        return LANGUAGE_PACKS[t3_model]["t3_model"]
     if t3_model.endswith(".safetensors"):
         return t3_model
     raise ValueError(
-        f"Unknown multilingual T3 model '{t3_model}'. "
-        f"Expected one of {sorted(MULTILINGUAL_T3_MODELS)} or a .safetensors filename."
+        f"Unknown multilingual T3 model '{t3_model}'. Expected one of "
+        f"{sorted(MULTILINGUAL_T3_MODELS)}, a language pack "
+        f"({sorted(LANGUAGE_PACKS)}), or a .safetensors filename."
     )
+
+
+def _resolve_repo_id(t3_model: str | None) -> str:
+    """Language packs live in their own repo; everything else in the base repo."""
+    if t3_model in LANGUAGE_PACKS:
+        return LANGUAGE_PACKS[t3_model]["repo_id"]
+    return REPO_ID
+
+
+def _first_existing(ckpt_dir: Path, names: list[str]) -> Path | None:
+    for name in names:
+        path = ckpt_dir / name
+        if path.exists():
+            return path
+    return None
 
 
 def punc_norm(text: str) -> str:
@@ -185,9 +240,26 @@ class ChatterboxMultilingualTTS:
         ckpt_dir,
         device,
         t3_model: str | None = None,
+        base_ckpt_dir=None,
     ) -> 'ChatterboxMultilingualTTS':
+        """Load from a checkpoint directory.
+
+        ``base_ckpt_dir`` is an optional fallback directory for assets a
+        Single Language Pack does not ship (``ve.pt``, ``conds.pt``).
+        """
         ckpt_dir = Path(ckpt_dir)
+        dirs = [ckpt_dir] + ([Path(base_ckpt_dir)] if base_ckpt_dir else [])
         t3_model = _resolve_multilingual_t3_model(t3_model)
+
+        def find(names: list[str], required: bool = True) -> Path | None:
+            for d in dirs:
+                if (path := _first_existing(d, names)) is not None:
+                    return path
+            if required:
+                raise FileNotFoundError(
+                    f"None of {names} found in {[str(d) for d in dirs]}"
+                )
+            return None
 
         # Always load to CPU first for non-CUDA devices to handle CUDA-saved models
         if device in ["cpu", "mps"]:
@@ -197,29 +269,38 @@ class ChatterboxMultilingualTTS:
 
         ve = VoiceEncoder()
         ve.load_state_dict(
-            torch.load(ckpt_dir / "ve.pt", map_location=map_location, weights_only=True)
+            torch.load(find(["ve.pt"]), map_location=map_location, weights_only=True)
         )
         ve.to(device).eval()
 
         t3 = T3(T3Config.multilingual())
-        t3_state = load_safetensors(ckpt_dir / t3_model)
+        t3_state = load_safetensors(find([t3_model]))
         if "model" in t3_state.keys():
             t3_state = t3_state["model"][0]
         t3.load_state_dict(t3_state)
         t3.to(device).eval()
 
         s3gen = S3Gen()
-        s3gen.load_state_dict(
-            torch.load(ckpt_dir / "s3gen.pt", map_location=map_location, weights_only=True)
+        # Language packs ship the decoder as s3gen_v3.pt, which omits the
+        # tokenizer's constant buffers (mel filterbank, STFT window). Those
+        # are rebuilt by the constructor, so tolerate them being absent but
+        # reject any checkpoint missing actual weights.
+        s3gen_state = torch.load(
+            find(["s3gen.pt", "s3gen_v3.pt"]), map_location=map_location, weights_only=True
         )
+        missing, unexpected = s3gen.load_state_dict(s3gen_state, strict=False)
+        if set(missing) - S3GEN_REBUILT_BUFFERS:
+            raise RuntimeError(f"S3Gen checkpoint is missing weights: {sorted(missing)}")
+        if unexpected:
+            raise RuntimeError(f"S3Gen checkpoint has unexpected keys: {sorted(unexpected)}")
         s3gen.to(device).eval()
 
         tokenizer = MTLTokenizer(
-            str(ckpt_dir / "grapheme_mtl_merged_expanded_v1.json")
+            str(find(["grapheme_mtl_merged_expanded_v1.json"]))
         )
 
         conds = None
-        if (builtin_voice := ckpt_dir / "conds.pt").exists():
+        if (builtin_voice := find(["conds.pt"], required=False)) is not None:
             conds = Conditionals.load(builtin_voice, map_location=map_location).to(device)
 
         return cls(t3, s3gen, ve, tokenizer, device, conds=conds)
@@ -238,17 +319,43 @@ class ChatterboxMultilingualTTS:
                 print("MPS not available because the current MacOS version is not 12.3+ and/or you do not have an MPS-enabled device on this machine.")
             device = "cpu"
 
+        repo_id = _resolve_repo_id(t3_model)
         t3_model = _resolve_multilingual_t3_model(t3_model)
+        shared_files = ["ve.pt", "conds.pt", "Cangjie5_TC.json"]
+
         ckpt_dir = Path(
             snapshot_download(
-                repo_id=REPO_ID,
+                repo_id=repo_id,
                 repo_type="model",
                 revision="main",
-                allow_patterns=["ve.pt", t3_model, "s3gen.pt", "grapheme_mtl_merged_expanded_v1.json", "conds.pt", "Cangjie5_TC.json"],
+                allow_patterns=[
+                    *shared_files,
+                    t3_model,
+                    "s3gen.pt",
+                    "s3gen_v3.pt",
+                    "grapheme_mtl_merged_expanded_v1.json",
+                ],
                 token=os.getenv("HF_TOKEN"),
             )
         )
-        return cls.from_local(ckpt_dir, device, t3_model=t3_model)
+
+        # Language packs only ship their own weights; pull the shared
+        # voice encoder and built-in voice from the base repo.
+        base_ckpt_dir = None
+        if repo_id != REPO_ID:
+            base_ckpt_dir = Path(
+                snapshot_download(
+                    repo_id=REPO_ID,
+                    repo_type="model",
+                    revision="main",
+                    allow_patterns=shared_files,
+                    token=os.getenv("HF_TOKEN"),
+                )
+            )
+
+        return cls.from_local(
+            ckpt_dir, device, t3_model=t3_model, base_ckpt_dir=base_ckpt_dir
+        )
     
     def prepare_conditionals(self, wav_fpath, exaggeration=0.5):
         ## Load reference wav
